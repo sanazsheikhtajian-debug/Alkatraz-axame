@@ -1215,7 +1215,8 @@
             examStartTime: null,
             examEndTime: null,
             deviceId: null,
-            db: null // IndexedDB instance
+            db: null, // IndexedDB instance
+            timerInterval: null // Timer reference for cleanup
         };
 
         // Question types
@@ -2745,15 +2746,27 @@
                                     <div style="font-weight: 500;">چانک ${toPersianNumber(idx + 1)}</div>
                                     <div style="color: #64748b; font-size: 13px;">زمان: ${time}</div>
                                 </div>
-                                <button onclick="playRecordingChunk(${rec.id}, '${type}')" class="btn btn-primary btn-small">
-                                    ▶️ پخش
-                                </button>
+                                <div style="display: flex; gap: 8px;">
+                                    <button onclick="playRecordingChunk(${rec.id}, '${type}')" class="btn btn-primary btn-small">
+                                        ▶️ پخش
+                                    </button>
+                                    <button onclick="downloadRecordingChunk(${rec.id}, '${type}', ${idx + 1})" class="btn btn-success btn-small">
+                                        💾 دانلود
+                                    </button>
+                                </div>
                             </div>
                         </div>
                     `;
                 });
                 
-                html += `</div>`;
+                html += `
+                    </div>
+                    <div style="margin-top: 16px; padding-top: 16px; border-top: 1px solid #e2e8f0;">
+                        <button onclick="downloadAllRecordings('${studentCode}', '${examId}', '${type}')" class="btn btn-success" style="width: 100%;">
+                            💾 دانلود همه چانک‌ها
+                        </button>
+                    </div>
+                `;
                 container.innerHTML = html;
                 overlay.appendChild(container);
                 document.body.appendChild(overlay);
@@ -2810,6 +2823,81 @@
             } catch (err) {
                 console.error('Error playing chunk:', err);
                 alert('خطا در پخش چانک.');
+            }
+        }
+
+        async function downloadRecordingChunk(recordingId, type, chunkNumber) {
+            try {
+                const recording = await new Promise((resolve, reject) => {
+                    const transaction = DB.db.transaction(['recordings'], 'readonly');
+                    const store = transaction.objectStore('recordings');
+                    const request = store.get(recordingId);
+                    request.onsuccess = () => resolve(request.result);
+                    request.onerror = () => reject(request.error);
+                });
+                
+                if (!recording) {
+                    alert('چانک پیدا نشد.');
+                    return;
+                }
+                
+                const blob = new Blob([recording.data], { type: recording.mimeType });
+                const url = URL.createObjectURL(blob);
+                
+                const extension = type === 'audio' ? 'webm' : 'webm';
+                const typeName = type === 'screen' ? 'screen' : (type === 'webcam' ? 'camera' : 'audio');
+                const fileName = `${typeName}-chunk-${chunkNumber}.${extension}`;
+                
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = fileName;
+                a.click();
+                
+                URL.revokeObjectURL(url);
+                alert(`✅ چانک ${chunkNumber} دانلود شد.`);
+                
+            } catch (err) {
+                console.error('Error downloading chunk:', err);
+                alert('خطا در دانلود چانک.');
+            }
+        }
+        
+        async function downloadAllRecordings(studentCode, examId, type) {
+            try {
+                const allRecordings = await DB.getRecordings(studentCode, examId);
+                const recordings = allRecordings.filter(r => r.type === type);
+                
+                if (!recordings || recordings.length === 0) {
+                    alert(`ضبط ${type === 'screen' ? 'صفحه' : (type === 'webcam' ? 'دوربین' : 'صدا')} پیدا نشد.`);
+                    return;
+                }
+                
+                // Download each chunk
+                for (let i = 0; i < recordings.length; i++) {
+                    const rec = recordings[i];
+                    const blob = new Blob([rec.data], { type: rec.mimeType });
+                    const url = URL.createObjectURL(blob);
+                    
+                    const extension = type === 'audio' ? 'webm' : 'webm';
+                    const typeName = type === 'screen' ? 'screen' : (type === 'webcam' ? 'camera' : 'audio');
+                    const fileName = `${studentCode}-${typeName}-chunk-${i + 1}.${extension}`;
+                    
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = fileName;
+                    a.click();
+                    
+                    URL.revokeObjectURL(url);
+                    
+                    // Wait a bit between downloads to avoid browser blocking
+                    await new Promise(resolve => setTimeout(resolve, 300));
+                }
+                
+                alert(`✅ ${toPersianNumber(recordings.length)} چانک دانلود شد.`);
+                
+            } catch (err) {
+                console.error('Error downloading all recordings:', err);
+                alert('خطا در دانلود ضبط‌ها.');
             }
         }
 
@@ -3254,12 +3342,21 @@
         }
 
         function stopAllRecordings() {
+            // Stop timer
+            if (APP_STATE.timerInterval) {
+                clearInterval(APP_STATE.timerInterval);
+                APP_STATE.timerInterval = null;
+            }
+            
+            // Stop recordings
             ['screen', 'webcam', 'audio'].forEach(type => {
                 if (APP_STATE.recordings[type]) {
                     APP_STATE.recordings[type].stop();
+                    APP_STATE.recordings[type] = null;
                 }
                 if (APP_STATE.mediaStreams[type]) {
                     APP_STATE.mediaStreams[type].getTracks().forEach(t => t.stop());
+                    APP_STATE.mediaStreams[type] = null;
                 }
             });
         }
@@ -3332,7 +3429,12 @@
         }
 
         function startTimer() {
-            const timerInterval = setInterval(() => {
+            // Clear any existing timer first
+            if (APP_STATE.timerInterval) {
+                clearInterval(APP_STATE.timerInterval);
+            }
+            
+            APP_STATE.timerInterval = setInterval(() => {
                 const now = Date.now();
                 const remaining = Math.max(0, Math.floor((APP_STATE.examEndTime - now) / 1000));
                 
@@ -3348,7 +3450,8 @@
                 }
                 
                 if (remaining === 0) {
-                    clearInterval(timerInterval);
+                    clearInterval(APP_STATE.timerInterval);
+                    APP_STATE.timerInterval = null;
                     submitExam(true);
                 }
                 
